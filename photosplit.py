@@ -10,18 +10,23 @@ import shutil
 import subprocess
 import sys
 import threading
+import warnings
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-Image.MAX_IMAGE_PIXELS = None
+from safe_output import (save_images_new, validate_output_directory,
+                         copy_original_safe, write_manifest, atomic_write_new)
+
+MAX_INPUT_PIXELS = 80_000_000
+Image.MAX_IMAGE_PIXELS = MAX_INPUT_PIXELS
 
 EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
 
 APP_NAME = "photo-scan-auto-splitter"
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.9.0-dev"
 
 
 def _runs(b):
@@ -355,7 +360,7 @@ def _watershed(m, ox, oy):
 _SEAM_SPAN_FRAC = 0.10
 _SEAM_EV_EDGE_FRAC = 0.12
 _MAX_PIECE_AR = 6.0
-_MIN_PIECE_FRAC = 0.01
+_MIN_PIECE_FRAC = 0.001
 _QUAD_LOCK_FILL = 0.92
 _QUAD_LOCK_AREA = 0.33
 # Real flatbed placement tilt is <~2.5 deg, but a genuinely tilted single print
@@ -384,7 +389,7 @@ def _quad_lock(m, page_area):
     return ar < 2.2
 
 
-def _find_seam(m, lum, lo=35.0):
+def _find_seam(m, lum, lo=35.0, rgb=None):
     """Best near-horizontal seam line inside comp mask m (image coords aligned).
     Returns cut[x] row indices, or None."""
     h, w = m.shape
@@ -399,7 +404,8 @@ def _find_seam(m, lum, lo=35.0):
         return None
     g = np.zeros((h, w), np.float32)
     if h > 5:
-        g[2:h - 2] = np.abs(lum[4:h] - lum[:h - 4])
+        g[2:h - 2] = (np.linalg.norm(rgb[4:h] - rgb[:h - 4], axis=2)
+                        if rgb is not None else np.abs(lum[4:h] - lum[:h - 4]))
     mg = max(12, int(0.08 * vext))
     ya, yb = y0 + mg, y1 - mg
     if yb - ya < 40:
@@ -690,9 +696,11 @@ def _seam_split(m, ox, oy, lum, page_area, depth=0, rgb=None):
     for axis in (0, 1):
         mm = m if axis == 0 else m.T
         ll = lc if axis == 0 else lc.T
-        cut = _find_seam(np.ascontiguousarray(mm), np.ascontiguousarray(ll), lo=35.0)
+        cut = _find_seam(np.ascontiguousarray(mm), np.ascontiguousarray(ll), lo=35.0,
+                         rgb=None if rc is None else (rc if axis == 0 else rc.transpose(1, 0, 2)))
         if cut is None:
-            cut = _find_seam(np.ascontiguousarray(mm), np.ascontiguousarray(ll), lo=25.0)
+            cut = _find_seam(np.ascontiguousarray(mm), np.ascontiguousarray(ll), lo=25.0,
+                             rgb=None if rc is None else (rc if axis == 0 else rc.transpose(1, 0, 2)))
         if cut is None:
             continue
         if axis == 0:
@@ -779,56 +787,34 @@ def _isect(n1, d1, n2, d2):
 
 
 def _refine(pts, q, inset):
-    q = q.astype(np.float64).copy()
-    for _ in range(3):
-        c = q.mean(axis=0)
-        lines = []
-        for i in range(4):
-            a, b = q[i], q[(i + 1) % 4]
-            e = b - a
-            L = math.hypot(e[0], e[1])
-            if L < 1e-6:
-                break
-            e /= L
-            n = np.array([e[1], -e[0]])
-            mid = (a + b) / 2
-            if float(np.dot(n, mid - c)) < 0:
-                n = -n
-            vals = pts @ n
-            mx = float(vals.max())
-            span = max(10.0, 0.04 * L)
-            band = vals >= mx - span
-            d = None
-            if int(band.sum()) >= 40:
-                bv = vals[band]
-                hist, edges = np.histogram(bv, bins=24)
-                kbin = int(np.argmax(hist))
-                c0 = 0.5 * (edges[kbin] + edges[kbin + 1])
-                sel2 = np.abs(bv - c0) <= 2.0
-                if int(sel2.sum()) >= 40:
-                    d = float(np.median(bv[sel2])) - inset
-            if d is None:
-                sel = vals >= mx - 3.0
-                if int(sel.sum()) < 40:
-                    sel = vals >= np.percentile(vals, 99.5) - 1.0
-                d = float(np.median(vals[sel])) - inset
-            lines.append((n, d))
-        if len(lines) < 4:
-            return q
-        nq = []
-        ok = True
-        for i in range(4):
-            n1, d1 = lines[(i - 1) % 4]
-            n2, d2 = lines[i]
-            p = _isect(n1, d1, n2, d2)
-            if p is None:
-                ok = False
-                break
-            nq.append(p)
-        if not ok:
-            return q
-        q = np.array(nq)
-    return q
+    """Minimum-area boundary rectangle; apply the requested inset only once.
+
+    The old interior-band histogram moved a valid edge inward on each of three
+    iterations. Enclosing the convex hull preserves boundary content instead.
+    Coordinates are pixel centres, so the enclosure includes half a pixel on
+    either side before any explicit inset. q is retained for API compatibility.
+    """
+    hull = _hull(np.asarray(pts, np.float64))
+    if hull is None:
+        return q.astype(np.float64).copy()
+    edges = np.roll(hull, -1, axis=0) - hull
+    angles = (np.arctan2(edges[:, 1], edges[:, 0]) + math.pi / 4) % (math.pi / 2) - math.pi / 4
+    best = None
+    for angle in np.unique(np.round(angles, 10)):
+        e = np.array([math.cos(angle), math.sin(angle)])
+        n = np.array([-e[1], e[0]])
+        x, y = hull @ e, hull @ n
+        area = (x.max() - x.min() + 1) * (y.max() - y.min() + 1)
+        if best is None or area < best[0] - 1e-6:
+            best = (area, e, n, x.min(), x.max(), y.min(), y.max())
+    _, e, n, x0, x1, y0, y1 = best
+    inset = max(0.0, float(inset))
+    x0, x1 = x0 - 0.5 + inset, x1 + 0.5 - inset
+    y0, y1 = y0 - 0.5 + inset, y1 + 0.5 - inset
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError('Requested inset would remove the entire photo.')
+    return np.array([x0 * e + y0 * n, x1 * e + y0 * n,
+                     x1 * e + y1 * n, x0 * e + y1 * n])
 
 
 def _desliver_side(mm, margin, rng):
@@ -948,86 +934,52 @@ def _extract(full, part, inv_scale, bg, tol, inset_full):
     ys, xs = np.nonzero(m)
     if len(ys) < 50:
         return None
-    sx0, sx1 = int(xs.min()) + ox, int(xs.max()) + ox
-    sy0, sy1 = int(ys.min()) + oy, int(ys.max()) + oy
-    fx0 = max(0, int(math.floor((sx0 - 4) * inv_scale)))
-    fy0 = max(0, int(math.floor((sy0 - 4) * inv_scale)))
-    fx1 = min(full.width, int(math.ceil((sx1 + 5) * inv_scale)))
-    fy1 = min(full.height, int(math.ceil((sy1 + 5) * inv_scale)))
-    if fx1 - fx0 < 40 or fy1 - fy0 < 40:
+    fx0 = max(0, int(math.floor((int(xs.min()) + ox - 4) * inv_scale)))
+    fy0 = max(0, int(math.floor((int(ys.min()) + oy - 4) * inv_scale)))
+    fx1 = min(full.width, int(math.ceil((int(xs.max()) + ox + 5) * inv_scale)))
+    fy1 = min(full.height, int(math.ceil((int(ys.max()) + oy + 5) * inv_scale)))
+    if fx1 - fx0 < 16 or fy1 - fy0 < 16:
         return None
     crop = full.crop((fx0, fy0, fx1, fy1))
-    wsc = min(1.0, 4200.0 / max(crop.size))
-    if wsc < 1.0:
-        ww = max(1, round(crop.width * wsc))
-        wh = max(1, round(crop.height * wsc))
-        work = crop.resize((ww, wh), Image.BILINEAR)
-    else:
-        ww, wh = crop.size
-        work = crop
-    sub = m[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
-    lab_s = _label(sub)
-    keep = np.zeros_like(sub)
-    for l in np.unique(lab_s):
-        if l == 0:
-            continue
-        cc = lab_s == l
-        if cc.sum() >= 2000:
-            keep |= cc
-    if keep.any():
-        sub = keep
-    up = np.asarray(Image.fromarray(sub.astype(np.uint8) * 255).resize((ww, wh), Image.BILINEAR)) > 100
-    up = _desliver(up)
-    arr = np.asarray(work, np.float32)
-    dist = np.sqrt(((arr - bg) ** 2).sum(axis=2))
-    fmask = (dist > tol) & up
-    pts = np.argwhere(fmask)[:, ::-1].astype(np.float64)
-    if len(pts) < 300:
+    scale = min(1.0, 3200.0 / max(crop.size))
+    work = crop.resize((max(1, round(crop.width * scale)),
+                        max(1, round(crop.height * scale))), Image.Resampling.BILINEAR) if scale < 1 else crop
+    # Map the mask at its actual origin; stretching its tight bbox over a
+    # padded crop misaligns tilted boundaries and used to lose edge pixels.
+    factor = 1.0 / (scale * inv_scale)
+    mask = Image.fromarray(m.astype(np.uint8) * 255).transform(
+        work.size, Image.Transform.AFFINE,
+        (factor, 0, fx0 / inv_scale - ox, 0, factor, fy0 / inv_scale - oy),
+        Image.Resampling.BILINEAR)
+    up = np.asarray(mask) > 32
+    # Keep the shape's outer boundary, not hundreds of thousands of interior
+    # samples. Holes in pale image content must not become crop boundaries.
+    boundary = up & ~np.asarray(Image.fromarray(up.astype(np.uint8) * 255)
+                                 .filter(ImageFilter.MinFilter(3))).astype(bool)
+    boundary[0] |= up[0]
+    boundary[-1] |= up[-1]
+    boundary[:, 0] |= up[:, 0]
+    boundary[:, -1] |= up[:, -1]
+    pts = np.argwhere(boundary)[:, ::-1].astype(np.float64)
+    if len(pts) < 4:
         return None
-    if len(pts) > 250000:
-        pts = pts[:: len(pts) // 250000 + 1]
-    inset = max(1.0, inset_full * wsc)
-    q = _refine(pts, _quad_corners(pts), inset)
-    xs_work = wsc
-    q[:, 0] = q[:, 0] / xs_work + fx0
-    q[:, 1] = q[:, 1] / xs_work + fy0
-    # Flatbed scans are flat: no perspective. Deskew to the fitted rectangle's
-    # angle (undoes placement rotation) and crop an axis-aligned rectangle.
-    a = math.atan2(q[1][1] - q[0][1], q[1][0] - q[0][0])
-    if abs(math.degrees(a)) > _MAX_DESKEW_DEG:
-        return _axis_crop(full, up, wsc, fx0, fy0, fx1, fy1, pts)
-    tight_fill = float(m.sum()) / float(max(1, (int(xs.max()) - int(xs.min()) + 1) * (int(ys.max()) - int(ys.min()) + 1)))
-    lr, _tb = _quad_side_diff(q)
-    if lr > 0.13 and tight_fill < 0.80:
-        return _axis_crop(full, up, wsc, fx0, fy0, fx1, fy1, pts)
-    ca, sa = math.cos(a), math.sin(a)
-    cx = float(q[:, 0].mean())
-    cy = float(q[:, 1].mean())
-    rot = np.empty_like(q)
-    dx = q[:, 0] - cx
-    dy = q[:, 1] - cy
-    rot[:, 0] = cx + dx * ca + dy * sa
-    rot[:, 1] = cy - dx * sa + dy * ca
-    rx0 = max(0, int(math.floor(rot[:, 0].min())))
-    ry0 = max(0, int(math.floor(rot[:, 1].min())))
-    rx1 = min(full.width, int(math.ceil(rot[:, 0].max())))
-    ry1 = min(full.height, int(math.ceil(rot[:, 1].max())))
-    if rx1 - rx0 < 100 or ry1 - ry0 < 100:
+    q = _refine(pts, _quad_corners(pts), max(0.0, inset_full * scale))
+    q[:, 0] = q[:, 0] / scale + fx0
+    q[:, 1] = q[:, 1] / scale + fy0
+    e, n = q[1] - q[0], q[3] - q[0]
+    width, height = float(np.linalg.norm(e)), float(np.linalg.norm(n))
+    if min(width, height) < 16:
         return None
-    box = (rx0, ry0, rx1, ry1)
-    # Mask everything outside the photo quad to white so neighbouring photos /
-    # background caught by the axis-aligned bbox of a deskewed (rotated) crop
-    # never bleed into the output.
-    qm = Image.new("L", full.size, 0)
-    qd = ImageDraw.Draw(qm)
-    qd.polygon([(float(p[0]), float(p[1])) for p in q], fill=255)
-    if abs(a) >= 1e-4:
-        qm = qm.rotate(math.degrees(a), resample=Image.NEAREST, center=(cx, cy))
-    qm = qm.crop(box)
-    out = full.crop(box) if abs(a) < 1e-4 else \
-        full.rotate(math.degrees(a), resample=Image.BICUBIC, center=(cx, cy)).crop(box)
-    white = Image.new("RGB", out.size, (255, 255, 255))
-    return Image.composite(out, white, qm)
+    e, n = e / width, n / height
+    size = (max(1, int(math.ceil(width))), max(1, int(math.ceil(height))))
+    # One local affine extraction avoids full-page masks/rotations per photo.
+    out = full.transform(size, Image.Transform.AFFINE,
+                         (e[0], n[0], q[0, 0], e[1], n[1], q[0, 1]),
+                         Image.Resampling.BICUBIC, fillcolor=(255, 255, 255))
+    for key in ('icc_profile', 'dpi'):
+        if key in full.info:
+            out.info[key] = full.info[key]
+    return out
 
 
 def _auto_upright(img):
@@ -1054,31 +1006,41 @@ def _auto_upright(img):
     return img
 
 
-def analyze_scan(path, tol=16.0, maxdim=3200, inset_full=4.0):
-    im = Image.open(path)
-    im = ImageOps.exif_transpose(im)
-    if im.mode != "RGB":
-        im = im.convert("RGB")
-    scale = maxdim / max(im.size)
-    if scale < 1.0:
-        small = im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))), Image.BILINEAR)
-    else:
-        scale = 1.0
-        small = im
+def analyze_scan(path, tol=16.0, maxdim=3200, inset_full=0.0):
+    if not math.isfinite(tol) or not 0 <= tol <= math.sqrt(3 * 255 ** 2):
+        raise ValueError('Background tolerance must be finite and between 0 and 441.7.')
+    if not isinstance(maxdim, int) or not 32 <= maxdim <= 3200:
+        raise ValueError('Analysis dimension must be between 32 and 3200 pixels.')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', Image.DecompressionBombWarning)
+        with Image.open(path) as source:
+            if source.width * source.height > MAX_INPUT_PIXELS:
+                raise ValueError('Image exceeds the configured pixel limit.')
+            if getattr(source, 'n_frames', 1) != 1:
+                raise ValueError('Multi-frame images are not supported; export each page first.')
+            im = ImageOps.exif_transpose(source)
+            if im.mode != 'RGB':
+                im = im.convert('RGB')
+            im.load()
+    scale = min(1.0, maxdim / max(im.size))
+    small = im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))),
+                      Image.Resampling.BILINEAR) if scale < 1 else im
     arr = np.asarray(small, np.float32)
     b = max(4, arr.shape[0] // 50)
     ring = np.concatenate([arr[:b].reshape(-1, 3), arr[-b:].reshape(-1, 3),
                            arr[:, :b].reshape(-1, 3), arr[:, -b:].reshape(-1, 3)])
     bg = np.median(ring, axis=0)
     dist = np.sqrt(((arr - bg) ** 2).sum(axis=2))
-    mimg = Image.fromarray((dist > tol).astype(np.uint8) * 255)
+    # On an entirely low-contrast page a fixed threshold can turn one pale
+    # print into disconnected stripes. Lower it before component detection,
+    # not after fragments have already been accepted as separate photos.
+    effective_tol = tol / 2 if tol > 4 and float(dist.max()) <= 2 * tol else tol
+    mimg = Image.fromarray((dist > effective_tol).astype(np.uint8) * 255)
     padded = ImageOps.expand(mimg, border=4, fill=0)
     opened = padded.filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MaxFilter(5))
-    opened = ImageOps.crop(opened, border=4)
-    mask = np.asarray(opened) > 127
-    mask = _majority(mask)
-    return {"path": path, "im": im, "small": small, "scale": scale, "bg": bg,
-            "tol": tol, "inset_full": inset_full, "mask": mask}
+    mask = _majority(np.asarray(ImageOps.crop(opened, border=4)) > 127)
+    return {'path': path, 'im': im, 'small': small, 'scale': scale, 'bg': bg,
+            'tol': tol, 'effective_tol': effective_tol, 'inset_full': inset_full, 'mask': mask}
 
 
 def _piece_ok(qm, page_area):
@@ -1107,7 +1069,7 @@ def _dedupe_parts(parts, page_area, frac=0.5):
 
     Sorts by area descending; a piece is a duplicate when > frac of its own
     mask overlaps the union of kept pieces. Guarantees every kept piece
-    contributes mostly-unique pixels — no photo is emitted twice.
+    contributes mostly-unique pixels -- no photo is emitted twice.
     """
     kept = []
     kept_union = None
@@ -1186,9 +1148,8 @@ def _extract_core(st, mask, rotate):
         img = _extract(im, part, inv, st["bg"], st["tol"], st["inset_full"])
         if img is None:
             continue
-        if _mostly_blank(img):
-            continue
-        img = _border_trim(img)
+        # Pale scene content is not proof of an empty photo. Border trimming
+        # is intentionally not automatic: an internal white band is ambiguous.
         out.append(_auto_upright(img) if rotate else img)
     return out, parts
 
@@ -1205,45 +1166,26 @@ def _mostly_blank(img, frac=0.95):
 
 def extract_parts(st, mask=None, rotate=False):
     if mask is None:
-        mask = st["mask"]
-    out, parts = _extract_core(st, mask, rotate)
-    # B3: coverage check + one bounded retry. Coverage = kept-piece mask area
-    # vs total photo-area in the original mask. If a big chunk was dropped or
-    # left merged, retry with a lower tolerance (rescues white-on-white photos
-    # whose mask collapses at the user tolerance) and keep the better result.
-    page_area = float(mask.size)
-    cov = sum(float(p[0].sum()) for p in parts) / page_area if parts else 0.0
-    if cov < 0.75 and mask is st["mask"] and st["tol"] > 10.0:
-        try:
-            st2 = analyze_scan(st["path"], tol=max(10.0, st["tol"] - 4.0),
-                               maxdim=3200, inset_full=st["inset_full"])
-            out2, parts2 = _extract_core(st2, st2["mask"], rotate)
-            cov2 = sum(float(p[0].sum()) for p in parts2) / page_area if parts2 else 0.0
-            if cov2 > cov and len(out2) > len(out):
-                out = out2
-        except Exception:
-            pass
+        mask = st['mask']
+    out, _ = _extract_core(st, mask, rotate)
+    # Retry only complete detection failure. The old page-area "coverage"
+    # test reran almost every sparse page and selected extra false splits.
+    if not out and mask is st['mask'] and st['tol'] > 4:
+        st2 = analyze_scan(st['path'], tol=max(4.0, min(10.0, st['tol'] / 2)),
+                           maxdim=3200, inset_full=st['inset_full'])
+        out, _ = _extract_core(st2, st2['mask'], rotate)
     return out
 
 
-def split_scan(path, tol=16.0, rotate=False, maxdim=3200, inset_full=4.0):
+def split_scan(path, tol=16.0, rotate=False, maxdim=3200, inset_full=0.0):
     st = analyze_scan(path, tol=tol, maxdim=maxdim, inset_full=inset_full)
     return extract_parts(st, rotate=rotate)
 
 
 def process_state(st, mask, outdir, fmt, quality, rotate):
+    validate_output_directory(outdir, [st['path']])
     imgs = extract_parts(st, mask, rotate=rotate)
-    stem = os.path.splitext(os.path.basename(st["path"]))[0]
-    written = []
-    for i, img in enumerate(imgs, 1):
-        name = "%s_%02d.%s" % (stem, i, "png" if fmt == "png" else "jpg")
-        p = os.path.join(outdir, name)
-        if fmt == "png":
-            img.save(p)
-        else:
-            img.save(p, quality=quality, subsampling=0)
-        written.append(p)
-    return written
+    return save_images_new(imgs, st['path'], outdir, fmt, quality)
 
 
 def process_file(path, outdir, fmt, quality, tol, rotate):
@@ -1306,43 +1248,36 @@ def _bt_side(a):
 
 
 def _border_trim(img):
-    """Group-2 post-cut validator: drop neighbor-photo bleed strips from the
-    final extracted piece using the full-res white-border landmark (mask-side
-    geometry cannot see these strips — see AGENTS.md dead-end notes)."""
-    a = np.asarray(img.convert("L"), np.float32)
+    """Experimental bleed heuristic, deliberately NOT used by extraction.
+
+    It cannot distinguish an internal white stripe from a physical print
+    border. Retained for explicit experiments only, with symmetric geometry.
+    """
+    a = np.asarray(img.convert('L'), np.float32)
     H, W = a.shape
-    if H < 400 or W < 400:
+    if min(H, W) < 400:
         return img
     box = [0, 0, W, H]
     for _ in range(2):
         moved = False
-        for side, arr in (("t", a), ("b", a[::-1]), ("l", a.T), ("r", a.T[:, ::-1])):
-            p = _bt_side(np.ascontiguousarray(arr))
-            if p is None:
+        for side in ('t', 'b', 'l', 'r'):
+            # Recompute after every crop: previous array views are stale.
+            view = {'t': a, 'b': a[::-1, :], 'l': a.T, 'r': a.T[::-1, :]}[side]
+            depth = _bt_side(np.ascontiguousarray(view))
+            if depth is None:
                 continue
-            if side == "t":
-                box[1] += p
-            elif side == "b":
-                box[3] -= p
-            elif side == "l":
-                box[0] += p
+            if side == 't':
+                box[1] += depth; a = a[depth:, :]
+            elif side == 'b':
+                box[3] -= depth; a = a[:-depth, :]
+            elif side == 'l':
+                box[0] += depth; a = a[:, depth:]
             else:
-                box[2] -= p
-            hh, ww = a.shape
-            if side == "t":
-                a = a[p:hh]
-            elif side == "b":
-                a = a[:hh - p]
-            elif side == "l":
-                a = a[:, p:ww]
-            else:
-                a = a[:, :ww - p]
+                box[2] -= depth; a = a[:, :-depth]
             moved = True
         if not moved:
             break
-    if box == [0, 0, W, H]:
-        return img
-    if box[2] - box[0] < 200 or box[3] - box[1] < 200:
+    if min(box[2] - box[0], box[3] - box[1]) < 200:
         return img
     return img.crop(tuple(box))
 
@@ -1399,13 +1334,13 @@ def run_regression(dirs, sig, compare):
     jobs = [(p, tol) for p in files for tol in (16.0, 20.0)]
     res = {}
     if jobs:
-        with ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
+        with ProcessPoolExecutor(max_workers=1) as ex:
             for (path, tol), v in ex.map(_reg_job, jobs):
                 print("done %s @%d" % (os.path.basename(path), tol), file=sys.stderr)
                 res["%s@%d" % (keys[path], tol)] = v
     if sig:
-        with open(sig, "w") as f:
-            json.dump(res, f, indent=1, sort_keys=True)
+        atomic_write_new(sig, lambda tmp: tmp.write_text(
+            json.dumps(res, indent=1, sort_keys=True), encoding='utf-8'))
         print("wrote %s (%d runs)" % (sig, len(res)))
     if compare:
         with open(compare) as f:
@@ -1432,12 +1367,17 @@ def run_regression(dirs, sig, compare):
 
 
 def open_folder(path):
-    if sys.platform.startswith("win"):
-        os.startfile(path)
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", path])
+    # Never dispatch editable arbitrary targets to Windows shell handlers.
+    target = os.path.abspath(os.fspath(path))
+    if not os.path.isdir(target):
+        raise ValueError('The completed output directory no longer exists.')
+    validate_output_directory(target)
+    if sys.platform.startswith('win'):
+        os.startfile(target)
+    elif sys.platform == 'darwin':
+        subprocess.Popen(['open', target])
     else:
-        subprocess.Popen(["xdg-open", path])
+        subprocess.Popen(['xdg-open', target])
 
 
 def _label_components(m):
@@ -1902,34 +1842,58 @@ def mask_editor(parent, st):
 
 
 def collect_inputs(inputs):
-    files = []
-    for x in inputs:
-        if os.path.isdir(x):
-            files += [os.path.join(x, f) for f in sorted(os.listdir(x))
-                      if os.path.splitext(f)[1].lower() in EXTS]
-        elif os.path.isfile(x):
-            files.append(x)
+    files, seen = [], set()
+    for value in inputs:
+        if os.path.isdir(value):
+            candidates = [os.path.join(value, name) for name in sorted(os.listdir(value))
+                          if os.path.splitext(name)[1].lower() in EXTS and
+                          os.path.isfile(os.path.join(value, name))]
+        else:
+            candidates = [value]  # Missing explicit paths must report an error.
+        for path in candidates:
+            key = os.path.normcase(os.path.abspath(path))
+            if key not in seen:
+                files.append(path); seen.add(key)
     return files
 
 
 def run_cli(a):
     files = collect_inputs(a.inputs)
     if not files:
-        print("No image files found.")
+        print('No image files found.')
         return 1
-    total = 0
-    for f in files:
-        outdir = a.out or os.path.join(os.path.dirname(os.path.abspath(f)), "split")
-        os.makedirs(outdir, exist_ok=True)
+    total, failures = 0, 0
+    records = {}
+    for path in files:
+        outdir = a.out or os.path.join(os.path.dirname(os.path.abspath(path)), 'split')
+        outdir = os.path.abspath(outdir)
+        record = {'input': os.path.abspath(path), 'outputs': [], 'status': 'error'}
+        records.setdefault(outdir, []).append(record)
         try:
-            written = process_file(f, outdir, a.format, a.quality, a.tolerance, a.rotate)
-        except Exception as e:
-            print("%s -> ERROR: %s" % (f, e))
-            continue
-        total += len(written)
-        print("%s -> %d photos -> %s" % (os.path.basename(f), len(written), outdir))
-    print("Done: %d photos." % total)
-    return 0
+            validate_output_directory(outdir, files)
+            written = process_file(path, outdir, a.format, a.quality, a.tolerance, a.rotate)
+            record['outputs'] = written
+            record['status'] = 'ok' if written else 'no_photos'
+            if not written:
+                failures += 1
+            total += len(written)
+            print('%s -> %d photos -> %s%s' % (os.path.basename(path), len(written), outdir,
+                  '' if written else ' (REVIEW REQUIRED: no photos detected)'))
+        except Exception as exc:
+            failures += 1
+            record['outputs'] = getattr(exc, 'written', [])
+            total += len(record['outputs'])
+            record['error'] = str(exc)
+            print('%s -> ERROR: %s' % (path, exc))
+    for outdir, items in records.items():
+        try:
+            validate_output_directory(outdir, files)
+            print('Manifest: ' + write_manifest(outdir, items))
+        except Exception as exc:
+            failures += 1
+            print('Manifest ERROR: %s' % exc)
+    print('Done: %d photos; %d failed/review-required operations.' % (total, failures))
+    return 1 if failures else 0
 
 
 def run_gui():
@@ -1941,12 +1905,12 @@ def run_gui():
               "  Debian/Ubuntu: sudo apt install python3-tk\n"
               "  Or use the command line:  python photosplit.py <files-or-folder>")
         return 1
+    from collections import namedtuple
+
     root = tk.Tk()
     root.title("%s v%s" % (APP_NAME, APP_VERSION))
     root.minsize(560, 480)
-
     files = []
-
     top = ttk.Frame(root, padding=8)
     top.pack(fill="x")
     lb = tk.Listbox(top, height=10, selectmode="extended", activestyle="none")
@@ -1954,7 +1918,6 @@ def run_gui():
     lb.configure(yscrollcommand=sb.set)
     lb.pack(side="left", fill="both", expand=True)
     sb.pack(side="left", fill="y")
-
     btns = ttk.Frame(root, padding=(8, 0))
     btns.pack(fill="x")
     b_add = ttk.Button(btns, text="Add images...")
@@ -1963,7 +1926,6 @@ def run_gui():
     b_add.pack(side="left")
     b_rem.pack(side="left", padx=6)
     b_clr.pack(side="left")
-
     opts = ttk.Frame(root, padding=8)
     opts.pack(fill="x")
     ttk.Label(opts, text="Output folder:").grid(row=0, column=0, sticky="w")
@@ -1979,162 +1941,287 @@ def run_gui():
                       values=["PNG (lossless)", "JPEG (quality 95)", "JPEG (quality 88)"])
     cb.grid(row=1, column=1, sticky="w", padx=6, pady=(6, 0))
     rot = tk.BooleanVar(value=False)
-    ttk.Checkbutton(opts, text="Auto-rotate sideways photos (experimental)", variable=rot)\
-        .grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    c_rot = ttk.Checkbutton(opts, text="Auto-rotate sideways photos (experimental)", variable=rot)
+    c_rot.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
     ttk.Label(opts, text="Background tolerance:").grid(row=3, column=0, sticky="w", pady=(6, 0))
-    tol = tk.IntVar(value=20)
-    ttk.Spinbox(opts, from_=8, to=60, textvariable=tol, width=6).grid(row=3, column=1, sticky="w", padx=6, pady=(6, 0))
+    # StringVar deliberately accepts unfinished/invalid edits; validate once at Start.
+    tol = tk.StringVar(value="20")
+    s_tol = ttk.Spinbox(opts, from_=0, to=441.7, increment=1, textvariable=tol, width=8)
+    s_tol.grid(row=3, column=1, sticky="w", padx=6, pady=(6, 0))
     step = tk.BooleanVar(value=False)
-    ttk.Checkbutton(opts, text="Pause per scan (review and correct each mask before splitting)",
-                    variable=step).grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    c_step = ttk.Checkbutton(opts, text="Pause per scan (review and correct each mask before splitting)",
+                            variable=step)
+    c_step.grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
     sub = tk.BooleanVar(value=False)
-    ttk.Checkbutton(opts, text="One subfolder per scan", variable=sub)\
-        .grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    c_sub = ttk.Checkbutton(opts, text="One subfolder per scan", variable=sub)
+    c_sub.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
     orig = tk.BooleanVar(value=False)
-    ttk.Checkbutton(opts, text="Also copy the original scan", variable=orig)\
-        .grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
-
+    c_orig = ttk.Checkbutton(opts, text="Also copy the original scan", variable=orig)
+    c_orig.grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
     act = ttk.Frame(root, padding=8)
     act.pack(fill="x")
     b_go = ttk.Button(act, text="Split photos")
     b_go.pack(side="left")
     b_pause = ttk.Button(act, text="Pause", state="disabled")
     b_pause.pack(side="left", padx=(6, 0))
-    pb = ttk.Progressbar(act, length=260, maximum=1)
+    b_cancel = ttk.Button(act, text="Cancel batch", state="disabled")
+    b_cancel.pack(side="left", padx=(6, 0))
+    pb = ttk.Progressbar(act, length=180, maximum=1)
     pb.pack(side="left", padx=10)
     b_open = ttk.Button(act, text="Open output folder", state="disabled")
     b_open.pack(side="left")
-
     status_var = tk.StringVar(value="Add scanned images, choose an output folder, then Split.")
-    ttk.Label(root, textvariable=status_var, padding=(8, 4), wraplength=540, justify="left")\
-        .pack(fill="x")
+    ttk.Label(root, textvariable=status_var, padding=(8, 4), wraplength=650, justify="left").pack(fill="x")
 
+    Batch = namedtuple("Batch", "paths outdir fmt quality tolerance rotate step sub original")
     q = queue.Queue()
-    busy = [False]
     pause_flag = threading.Event()
     abort = threading.Event()
-    review = {"st": None, "result": None, "ev": threading.Event()}
-    flags = {"step": False, "tol": 20, "rot": False, "sub": False, "orig": False}
+    review_lock = threading.Lock()
+    pending_review = [None]
+    worker_thread = [None]
+    busy = [False]
+    closing = [False]
+    destroyed = [False]
+    in_review = [False]
+    review_windows_before = [None]
+    completion = [None]
+    completed_output = [None]
+    gui_errors = []
 
     def refresh():
         lb.delete(0, "end")
         for f, n in files:
             lb.insert("end", f + ("   -> %d photos" % n if n is not None else ""))
 
-    def set_busy(v):
-        busy[0] = v
-        for b in (b_add, b_rem, b_clr, b_go, b_out):
-            b.configure(state="disabled" if v else "normal")
-        b_pause.configure(state="normal" if v else "disabled", text="Pause")
-        if not v:
+    def set_busy(value):
+        busy[0] = value
+        state = "disabled" if value or closing[0] else "normal"
+        for widget in (b_add, b_rem, b_clr, b_go, b_out, e_out, s_tol,
+                       c_rot, c_step, c_sub, c_orig):
+            widget.configure(state=state)
+        cb.configure(state="disabled" if value or closing[0] else "readonly")
+        b_pause.configure(state="normal" if value and not abort.is_set() else "disabled", text="Pause")
+        b_cancel.configure(state="normal" if value and not abort.is_set() else "disabled")
+        b_open.configure(state="normal" if completed_output[0] and not value and not closing[0] else "disabled")
+        if not value:
             pause_flag.clear()
-        if not v:
-            b_open.configure(state="normal" if files and any(n is not None for _, n in files) else "disabled")
 
     def add():
-        p = filedialog.askopenfilenames(parent=root, title="Choose scans",
-                                        filetypes=[("Images", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp"),
-                                                   ("All files", "*.*")])
-        for x in p:
-            files.append([x, None])
+        if busy[0] or closing[0]:
+            return
+        paths = filedialog.askopenfilenames(parent=root, title="Choose scans",
+                    filetypes=[("Images", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp"), ("All files", "*.*")])
+        for path in paths:
+            files.append([path, None])
         if files and not out_var.get():
             out_var.set(os.path.join(os.path.dirname(files[0][0]), "split"))
         refresh()
-        b_open.configure(state="disabled")
 
     def rem():
-        sel = set(lb.curselection())
-        for i in sorted(sel, reverse=True):
+        if busy[0] or closing[0]:
+            return
+        for i in sorted(lb.curselection(), reverse=True):
             del files[i]
         refresh()
 
     def clr():
-        files.clear()
-        refresh()
-        b_open.configure(state="disabled")
+        if not busy[0] and not closing[0]:
+            files.clear()
+            refresh()
 
     def browse():
-        d = filedialog.askdirectory(parent=root)
-        if d:
-            out_var.set(d)
+        if busy[0] or closing[0]:
+            return
+        directory = filedialog.askdirectory(parent=root)
+        if directory:
+            out_var.set(directory)
 
-    def worker(f, qly, outdir):
+    def release_review():
+        # Serialize registration and cancellation: no lost wakeup if Close races
+        # with the worker just about to publish its review request.
+        with review_lock:
+            request = pending_review[0]
+            if request is not None:
+                request["result"] = ("cancel", None)
+                request["event"].set()
+
+    def dismiss_review_windows():
+        before = review_windows_before[0]
+        if before is not None:
+            for child in root.winfo_children():
+                if isinstance(child, tk.Toplevel) and child not in before:
+                    try:
+                        child.destroy()
+                    except tk.TclError:
+                        pass
+
+    def cancel_batch():
+        if not busy[0]:
+            return
+        abort.set()
+        pause_flag.clear()
+        release_review()
+        dismiss_review_windows()
+        b_pause.configure(state="disabled")
+        b_cancel.configure(state="disabled")
+        status_var.set("Cancelling safely; waiting for the current operation to finish...")
+
+    def worker(batch):
+        # No Tk objects or mutable GUI settings are read here.
         total = 0
-        errs = []
+        copied = 0
+        errors = []
+        records = [{"input": path, "outputs": [], "status": "not_processed"}
+                   for path in batch.paths]
         cancelled = False
-        for i, (path, _) in enumerate(list(files)):
-            if abort.is_set():
-                cancelled = True
-                break
-            name = os.path.basename(path)
-            try:
-                st = analyze_scan(path, tol=flags["tol"])
-            except Exception as e:
-                errs.append("%s: %s" % (name, e))
-                q.put(("file", i, 0, None))
-                continue
-            mask = st["mask"]
-            if flags["step"] or pause_flag.is_set():
-                review["st"] = st
-                review["result"] = None
-                review["ev"].clear()
-                q.put(("review", i, name, None))
-                review["ev"].wait()
-                act, m = review["result"] or ("cancel", None)
-                review["st"] = None
-                pause_flag.clear()
-                if act == "skip":
-                    q.put(("status", "Skipped %s." % name))
-                    q.put(("file", i, 0, None))
-                    continue
-                if act == "cancel":
+        try:
+            for i, path in enumerate(batch.paths):
+                if abort.is_set():
                     cancelled = True
-                    q.put(("file", i, 0, None))
                     break
-                mask = m
-            try:
-                q.put(("status", "Splitting %s..." % name))
-                destdir = outdir
-                if flags["sub"]:
-                    destdir = os.path.join(outdir, os.path.splitext(name)[0])
+                name = os.path.basename(path)
+                record = records[i]
+                record["status"] = "cancelled"
+                count = 0
+                try:
+                    q.put(("status", "Analyzing %s..." % name))
+                    st = analyze_scan(path, tol=batch.tolerance)
+                    if abort.is_set():
+                        cancelled = True
+                        break
+                    mask = st["mask"]
+                    if batch.step or pause_flag.is_set():
+                        request = {"st": st, "result": ("cancel", None), "event": threading.Event()}
+                        with review_lock:
+                            if abort.is_set():
+                                cancelled = True
+                                break
+                            pending_review[0] = request
+                        try:
+                            q.put(("review", i, name, request))
+                            request["event"].wait()
+                            action, edited_mask = request["result"]
+                        finally:
+                            with review_lock:
+                                if pending_review[0] is request:
+                                    pending_review[0] = None
+                            pause_flag.clear()
+                        if abort.is_set() or action == "cancel":
+                            cancelled = True
+                            break
+                        if action == "skip":
+                            record["status"] = "skipped"
+                            q.put(("status", "Skipped %s." % name))
+                            continue
+                        mask = edited_mask
+                    if abort.is_set():
+                        cancelled = True
+                        break
+                    destdir = batch.outdir
+                    if batch.sub:
+                        destdir = os.path.join(destdir, os.path.splitext(name)[0])
+                    # Recheck before creation/writes, including per-scan folders.
+                    validate_output_directory(destdir, batch.paths)
                     os.makedirs(destdir, exist_ok=True)
-                written = process_state(st, mask, destdir, f, qly or 95, flags["rot"])
-                if flags["orig"]:
-                    shutil.copy2(path, os.path.join(destdir, name))
-                total += len(written)
-                q.put(("file", i, len(written), None))
-            except Exception as e:
-                errs.append("%s: %s" % (name, e))
-                q.put(("file", i, 0, None))
-        if cancelled:
-            msg = "Cancelled: %d photos saved to %s." % (total, outdir) if total else "Cancelled."
-        else:
-            msg = "Done: %d photos saved to %s" % (total, outdir)
-        if errs:
-            msg += "\nErrors: " + "; ".join(errs)
-        q.put(("done", total, outdir if (total and not cancelled) else None, msg))
+                    if abort.is_set():
+                        cancelled = True
+                        break
+                    q.put(("status", "Splitting %s..." % name))
+                    written = process_state(st, mask, destdir, batch.fmt, batch.quality, batch.rotate)
+                    record["outputs"] = written
+                    record["status"] = "ok" if written else "no_photos"
+                    if not written:
+                        errors.append(name + ": no photos detected; review required")
+                    count = len(written)
+                    total += count
+                    if batch.original and not abort.is_set():
+                        copy_original_safe(path, destdir)
+                        copied += 1
+                except Exception as exc:
+                    # process_state may fail after committing earlier crops.
+                    # Preserve their count and completed-output destination.
+                    # A later original-copy failure must not count them twice.
+                    if not count:
+                        count = len(getattr(exc, "written", []) or [])
+                        total += count
+                    record["status"] = "error"
+                    record["error"] = str(exc)
+                    if not record["outputs"]:
+                        record["outputs"] = list(getattr(exc, "written", []) or [])
+                    errors.append("%s: %s" % (name, exc))
+                finally:
+                    q.put(("file", i, count))
+        except Exception as exc:
+            errors.append("Batch failed: %s" % exc)
+        finally:
+            cancelled = cancelled or abort.is_set()
+            manifest = None
+            try:
+                manifest = write_manifest(batch.outdir, records)
+            except Exception as exc:
+                errors.append("Manifest: %s" % exc)
+            prefix = "Cancelled" if cancelled else "Done"
+            msg = "%s: %d photos saved to %s." % (prefix, total, batch.outdir)
+            if manifest:
+                msg += "\nManifest: " + manifest
+            if copied:
+                msg += " %d original scans copied." % copied
+            if errors:
+                msg += "\nErrors: " + "; ".join(errors)
+            q.put(("done", total, (batch.outdir, batch.paths) if total or copied else None, msg))
 
     def go():
+        if busy[0] or closing[0]:
+            return
         if not files:
-            messagebox.showinfo(APP_NAME, "Add some images first.")
+            messagebox.showinfo(APP_NAME, "Add some images first.", parent=root)
             return
-        fmtmap = {"PNG (lossless)": ("png", None), "JPEG (quality 95)": ("jpeg", 95),
-                  "JPEG (quality 88)": ("jpeg", 88)}
-        f, qly = fmtmap[fmt.get()]
-        outdir = os.path.abspath(out_var.get() or os.path.join(os.path.dirname(files[0][0]), "split"))
         try:
+            tolerance = float(tol.get())
+            if not math.isfinite(tolerance) or not 0.0 <= tolerance <= 441.7:
+                raise ValueError("Background tolerance must be a finite number from 0 to 441.7.")
+            fmtmap = {"PNG (lossless)": ("png", 95), "JPEG (quality 95)": ("jpeg", 95),
+                      "JPEG (quality 88)": ("jpeg", 88)}
+            if fmt.get() not in fmtmap:
+                raise ValueError("Choose one of the supported output formats.")
+            output_format, quality = fmtmap[fmt.get()]
+            paths = tuple(os.path.abspath(path) for path, _ in files)
+            text = out_var.get().strip() or os.path.join(os.path.dirname(paths[0]), "split")
+            if "://" in text or text.startswith(("\\\\", "//")):
+                raise ValueError("Choose a local output directory, not a URL or UNC path.")
+            outdir = os.path.abspath(text)
+            # Do not depend on the validator returning a path; its contract is to reject unsafe paths.
+            validate_output_directory(outdir, paths)
+            batch = Batch(paths, outdir, output_format, quality, tolerance,
+                          bool(rot.get()), bool(step.get()), bool(sub.get()), bool(orig.get()))
             os.makedirs(outdir, exist_ok=True)
-        except OSError as e:
-            status_var.set("Cannot create output folder: %s" % e)
+        except Exception as exc:
+            status_var.set("Cannot start: %s" % exc)
             return
-        snap()
-        set_busy(True)
         abort.clear()
+        pause_flag.clear()
+        completion[0] = None
+        completed_output[0] = None
+        gui_errors.clear()
+        for entry in files:
+            entry[1] = None
+        refresh()
+        set_busy(True)
         status_var.set("Working...")
-        pb.configure(maximum=len(files), value=0)
-        threading.Thread(target=worker, args=(f, qly, outdir), daemon=True).start()
+        pb.configure(maximum=len(batch.paths), value=0)
+        thread = threading.Thread(target=worker, args=(batch,), name="PhotoSplit worker", daemon=False)
+        worker_thread[0] = thread
+        try:
+            thread.start()
+        except Exception as exc:
+            worker_thread[0] = None
+            set_busy(False)
+            status_var.set("Cannot start worker: %s" % exc)
 
     def toggle_pause():
+        if not busy[0] or abort.is_set() or closing[0]:
+            return
         if pause_flag.is_set():
             pause_flag.clear()
             b_pause.configure(text="Pause")
@@ -2144,54 +2231,137 @@ def run_gui():
             b_pause.configure(text="Resume")
             status_var.set("Pause armed: the next scan will open for review.")
 
-    def snap():
-        flags["step"] = bool(step.get())
-        flags["tol"] = int(tol.get())
-        flags["rot"] = bool(rot.get())
-        flags["sub"] = bool(sub.get())
-        flags["orig"] = bool(orig.get())
+    def record_gui_error(exc):
+        text = "GUI error: %s" % exc
+        gui_errors.append(text)
+        cancel_batch()
+        status_var.set(text + ("\nCancelling safely..." if busy[0] else ""))
+
+    def callback_error(exc_type, exc_value, traceback):
+        # Tk normally swallows callback exceptions inside the modal editor.
+        # Convert them into a visible batch cancellation and release its waiter.
+        record_gui_error(exc_value)
+
+    def handle_review(item):
+        _, i, name, request = item
+        result = ("cancel", None)
+        before = None
+        try:
+            if closing[0] or abort.is_set() or request["event"].is_set():
+                return
+            before = set(root.winfo_children())
+            review_windows_before[0] = before
+            in_review[0] = True
+            b_pause.configure(text="Pause")
+            status_var.set("Reviewing %s - correct the mask, then click OK to split." % name)
+            pb.configure(value=i)
+            result = mask_editor(root, request["st"])
+            if (not isinstance(result, (tuple, list)) or len(result) != 2
+                    or result[0] not in ("ok", "skip", "cancel")
+                    or (result[0] == "ok" and result[1] is None)):
+                raise ValueError("Mask editor returned an invalid result.")
+        except Exception as exc:
+            result = ("cancel", None)
+            record_gui_error(exc)
+        finally:
+            # Set the event before any cleanup that itself could raise.
+            with review_lock:
+                request["result"] = ("cancel", None) if abort.is_set() or closing[0] else result
+                request["event"].set()
+            try:
+                if before is not None:
+                    dismiss_review_windows()
+            finally:
+                review_windows_before[0] = None
+                in_review[0] = False
+
+    def finish_if_stopped():
+        thread = worker_thread[0]
+        if thread is not None and thread.is_alive():
+            return
+        # The worker can enqueue its final message between get_nowait() and
+        # is_alive(); consume that queued completion on the next tick first.
+        if busy[0] and completion[0] is None and not q.empty():
+            return
+        if thread is not None:
+            thread.join()
+            worker_thread[0] = None
+        if busy[0] and not in_review[0]:
+            done = completion[0]
+            if done is None:
+                status_var.set("Worker stopped without a completion report.")
+            else:
+                _, total, output, msg = done
+                completed_output[0] = output
+                if gui_errors:
+                    msg += "\n" + "\n".join(gui_errors)
+                status_var.set(msg)
+                root.title("%s v%s - %d photos" % (APP_NAME, APP_VERSION, total))
+            set_busy(False)
+        if closing[0] and not in_review[0]:
+            destroyed[0] = True
+            root.destroy()
 
     def poll():
         try:
-            snap()
             while True:
-                item = q.get_nowait()
-                if item[0] == "file":
-                    _, i, n, _ = item
-                    files[i][1] = n
-                    pb.configure(value=i + 1)
-                    refresh()
-                elif item[0] == "status":
-                    status_var.set(item[1])
-                elif item[0] == "review":
-                    _, i, name, _ = item
-                    b_pause.configure(text="Pause")
-                    status_var.set("Reviewing %s - correct the mask, then click OK to split." % name)
-                    pb.configure(value=i)
-                    act, m = mask_editor(root, review["st"])
-                    review["result"] = (act, m)
-                    review["ev"].set()
-                elif item[0] == "done":
-                    _, total, outdir, msg = item
-                    status_var.set(msg)
-                    pb.configure(value=pb["maximum"])
-                    set_busy(False)
-                    if outdir:
-                        b_open.configure(state="normal")
-                    root.title("%s v%s - %d photos" % (APP_NAME, APP_VERSION, total))
-        except queue.Empty:
-            pass
-        root.after(120, poll)
+                try:
+                    item = q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if item[0] == "file":
+                        _, i, count = item
+                        files[i][1] = count
+                        pb.configure(value=i + 1)
+                        refresh()
+                    elif item[0] == "status":
+                        if not abort.is_set() and not closing[0]:
+                            status_var.set(item[1])
+                    elif item[0] == "review":
+                        handle_review(item)
+                    elif item[0] == "done":
+                        completion[0] = item
+                except Exception as exc:
+                    record_gui_error(exc)
+            finish_if_stopped()
+        except Exception as exc:
+            record_gui_error(exc)
+        finally:
+            # Never read editable settings here. Even a failed queue/UI handler
+            # must not permanently stop polling or strand the non-daemon worker.
+            if not destroyed[0]:
+                try:
+                    root.after(120, poll)
+                except tk.TclError:
+                    abort.set()
+                    release_review()
 
     def on_close():
-        if busy[0]:
-            if not messagebox.askyesno(APP_NAME, "A batch is running. Abort and quit?"):
-                return
-            abort.set()
-            if review["st"] is not None:
-                review["result"] = ("cancel", None)
-                review["ev"].set()
-        root.destroy()
+        if closing[0]:
+            return
+        if busy[0] and not messagebox.askyesno(APP_NAME, "A batch is running. Abort and quit?", parent=root):
+            return
+        closing[0] = True
+        abort.set()
+        release_review()
+        cancel_batch()
+        set_busy(busy[0])
+        status_var.set("Closing safely; waiting for the worker to finish...")
+        # poll() joins only a stopped worker, then destroys the root. If a
+        # review is modal, dismissing it lets that poll callback unwind first.
+
+    def open_completed():
+        if busy[0] or closing[0] or completed_output[0] is None:
+            return
+        directory, input_paths = completed_output[0]
+        try:
+            validate_output_directory(directory, input_paths)
+            if not os.path.isdir(directory):
+                raise ValueError("The completed output directory no longer exists.")
+            open_folder(directory)
+        except Exception as exc:
+            status_var.set("Cannot open completed output folder: %s" % exc)
 
     b_add.configure(command=add)
     b_rem.configure(command=rem)
@@ -2199,10 +2369,26 @@ def run_gui():
     b_out.configure(command=browse)
     b_go.configure(command=go)
     b_pause.configure(command=toggle_pause)
-    b_open.configure(command=lambda: open_folder(out_var.get() or "."))
+    b_cancel.configure(command=cancel_batch)
+    b_open.configure(command=open_completed)
+    root.report_callback_exception = callback_error
     root.protocol("WM_DELETE_WINDOW", on_close)
     poll()
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        # Covers an unexpected mainloop exit too; never abandon a live writer.
+        abort.set()
+        release_review()
+        thread = worker_thread[0]
+        if thread is not None:
+            thread.join()
+        if not destroyed[0]:
+            destroyed[0] = True
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
     return 0
 
 
@@ -2228,4 +2414,6 @@ def main():
 
 
 if __name__ == "__main__":
+    from multiprocessing import freeze_support
+    freeze_support()
     main()

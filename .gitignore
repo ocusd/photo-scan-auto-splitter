@@ -3,6 +3,7 @@ Scan_*
 split/
 __pycache__/
 *.pyc
+.venv/
 
 # Build artifacts (the exe ships as a GitHub release asset)
 PhotoSplit.exe
