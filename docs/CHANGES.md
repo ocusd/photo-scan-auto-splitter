@@ -3,6 +3,27 @@
 Base: `GIT-PROTONU/photo-scan-auto-splitter` commit
 `b78e9a5cc404fba155c0181070fa5fb8ebd6d090`.
 
+## Tight-layout fixes and optional upright guessing
+
+- Fixed scanner-background estimation for tightly packed sheets: the old broad
+  perimeter band sampled photo content and could invert the segmentation mask.
+  The replacement uses a narrow, bounded outer strip; covered edges remain ambiguous.
+- Repair tiny foreground bridges in otherwise near-empty page-spanning gutters,
+  without removing source pixels. Preserve complete print boundaries rather than
+  cutting on scene edges after an accidental merge.
+- Reject color seams that lack foreground support on both sides, preventing the
+  tested internal white-band split. Synthetic tests include narrow white/dark
+  margins, JPEGs, gutter obstructions, marker preservation and white scene bands.
+- Replaced optional brightness-based upright guessing with reviewed local
+  RightWayUp Max INT8 inference, conservative abstention and quarter-turn transpose.
+  No runtime downloads. Missing backend fails visibly; uncertain photos remain
+  unchanged and are flagged for review in CLI/GUI and per-output manifests.
+- Added a separate orientation container target, complete optional wheel lock,
+  hash-verified explicit model provisioner, synthetic adapter/integration tests,
+  dependency-install matrix and real-model offline container smoke coverage.
+- Supplied real-photo examples are local validation only; no originals, crops,
+  thumbnails or image-derived fixtures are distributed in this repository.
+
 ## Podman CLI support
 
 - Added a digest-pinned official Python/Debian CLI image with hash-locked runtime

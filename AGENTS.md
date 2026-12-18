@@ -19,9 +19,23 @@ we deliberately fixed. They are historical evidence, not a required golden outpu
 
 - `photosplit.py`: algorithms, CLI and tkinter GUI.
 - `safe_output.py`: local output validation, no-overwrite atomic publication, manifests.
+- `orientation.py`: optional local-only RightWayUp Max INT8 adapter; `--rotate`
+  preflight must fail visibly without weights/dependencies. Respect abstention,
+  preserve full-resolution pixels with quarter-turn transpose, and record applied
+  vs suggested angles. Never restore a brightness fallback or runtime download.
+- `tools/fetch_orientation_model.py`: explicit online build/provisioning only,
+  immutable revision and hash/size checks. Models stay out of Git/build context.
+  Provisioning uses owner-only temporary files; when provisioning as root during
+  an image build, explicitly set known public assets to 0644/directories to 0755
+  before switching to UID1000. Verify actual non-root model preflight in CI.
+- Container default is the lightweight stage; `--target orientation` is opt-in.
+  Its actual-model smoke must run with `--network=none` and synthetic images only.
 - `tests/`: deterministic synthetic fixtures only. Never commit private photos.
 - Default extraction must preserve detected photo boundaries. Do not restore
   iterative interior-band insets or automatically delete content based on white bands.
+- Scanner-background sampling must stay narrowly bounded at the perimeter: broad
+  page-percentage bands absorb photo content on tightly packed scans. Sparse-gutter
+  repair is segmentation only, not permission to erase source pixels or trim edges.
 - `_border_trim` is an experimental helper, not called by normal extraction.
 - Finite image-size limits must remain enabled. Avoid full-page masks/rotation per crop.
 - Outputs must never overwrite existing files, even if a destination appears during

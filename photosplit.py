@@ -467,6 +467,13 @@ def _find_seam(m, lum, lo=35.0, rgb=None):
     xi = np.arange(x0, x1 + 1)
     if m[cut[xi], xi].mean() < _SEAM_SPAN_FRAC:
         return None
+    # A strong edge against a background-colored hole can be scene content
+    # (white clothing/wall/band), not a boundary between two touching prints.
+    # Require photo-mask support on BOTH sides, not only on the chosen edge.
+    # Real scanner gaps are handled by connected components/gutter repair.
+    for offset in (-3, 3):
+        if m[np.clip(cut[xi] + offset, 0, h - 1), xi].mean() < 0.5:
+            return None
     return cut
 
 
@@ -983,27 +990,79 @@ def _extract(full, part, inv_scale, bg, tol, inset_full):
 
 
 def _auto_upright(img):
-    small = img.copy()
-    small.thumbnail((500, 500))
-    g = np.asarray(small.convert("L"), np.float32)
-    gx = float(np.abs(np.diff(g, axis=1)).mean())
-    gy = float(np.abs(np.diff(g, axis=0)).mean())
-    if gx > gy * 1.3:
-        best = None
-        best_score = -1e9
-        for rot in (90, 270):
-            cand = img.transpose(Image.ROTATE_90 if rot == 90 else Image.ROTATE_270)
-            cs = cand.copy()
-            cs.thumbnail((500, 500))
-            cg = np.asarray(cs.convert("L"), np.float32)
-            h = cg.shape[0]
-            band = max(1, h // 8)
-            score = float(cg[:band].mean()) - float(cg[-band:].mean())
-            if score > best_score:
-                best_score = score
-                best = cand
-        return best
-    return img
+    from orientation import orient_image
+    output, decision = orient_image(img)
+    output.info['photosplit_orientation'] = decision
+    return output
+
+
+def _orientation_ready():
+    from orientation import preflight, OrientationUnavailable
+    ready = preflight()
+    if not ready['available']:
+        raise OrientationUnavailable(ready['reason'])
+
+
+class _ProcessedOutputs(list):
+    """List-compatible paths plus decisions for exactly the committed crops."""
+    def __init__(self, paths, images):
+        super().__init__(paths)
+        self.orientation = [dict(output=path, **image.info['photosplit_orientation'])
+                            for path, image in zip(paths, images)
+                            if 'photosplit_orientation' in image.info]
+
+
+def _record_orientation(record, written):
+    decisions = getattr(written, 'orientation', [])
+    if not decisions:
+        return 0
+    record['orientation'] = decisions
+    uncertain = sum(bool(item['abstained']) for item in decisions)
+    record['orientation_review_required'] = bool(uncertain)
+    return uncertain
+
+
+def _scanner_background(arr):
+    """Sample the actual scanner perimeter, not a wide strip of photo content.
+
+    A 2%-of-page band can be mostly photographs on tightly packed sheets. Its
+    median is then a scene color, reversing the foreground/background mask.
+    Keep the band small and bounded at the analysis resolution. If prints cover
+    the perimeter too, background inference is inherently ambiguous.
+    """
+    b = max(1, min(8, min(arr.shape[:2]) // 400))
+    ring = np.concatenate([arr[:b].reshape(-1, 3), arr[-b:].reshape(-1, 3),
+                           arr[:, :b].reshape(-1, 3), arr[:, -b:].reshape(-1, 3)])
+    return np.median(ring, axis=0)
+
+
+def _separate_sparse_gutters(mask):
+    """Break tiny bridges across otherwise empty, page-spanning scanner gaps.
+
+    Dust/JPEG shadows can join two prints over <2% of a gutter's length. Do not
+    search color edges inside pictures: require an interior, >=3-pixel-wide
+    near-background corridor with foreground on both sides. Remove just a thin
+    centre line as a segmentation barrier, not the whole gutter or image data.
+    Original pixels remain available to the enclosing-rectangle extraction.
+    """
+    result = mask.copy()
+    for axis in (0, 1):
+        occupancy = mask.mean(axis=axis)
+        for start, end in _runs(occupancy < 0.02):
+            if start == 0 or end == len(occupancy) - 1 or end - start + 1 < 3:
+                continue
+            # A pure gap is already disconnected. Do not change it or trim edges.
+            if not occupancy[start:end + 1].any():
+                continue
+            if (occupancy[:start].max() < 0.1 or
+                    occupancy[end + 1:].max() < 0.1):
+                continue
+            mid = (start + end) // 2
+            if axis == 0:
+                result[:, mid - 1:mid + 2] = False
+            else:
+                result[mid - 1:mid + 2, :] = False
+    return result
 
 
 def analyze_scan(path, tol=16.0, maxdim=3200, inset_full=0.0):
@@ -1026,10 +1085,7 @@ def analyze_scan(path, tol=16.0, maxdim=3200, inset_full=0.0):
     small = im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))),
                       Image.Resampling.BILINEAR) if scale < 1 else im
     arr = np.asarray(small, np.float32)
-    b = max(4, arr.shape[0] // 50)
-    ring = np.concatenate([arr[:b].reshape(-1, 3), arr[-b:].reshape(-1, 3),
-                           arr[:, :b].reshape(-1, 3), arr[:, -b:].reshape(-1, 3)])
-    bg = np.median(ring, axis=0)
+    bg = _scanner_background(arr)
     dist = np.sqrt(((arr - bg) ** 2).sum(axis=2))
     # On an entirely low-contrast page a fixed threshold can turn one pale
     # print into disconnected stripes. Lower it before component detection,
@@ -1039,6 +1095,7 @@ def analyze_scan(path, tol=16.0, maxdim=3200, inset_full=0.0):
     padded = ImageOps.expand(mimg, border=4, fill=0)
     opened = padded.filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MaxFilter(5))
     mask = _majority(np.asarray(ImageOps.crop(opened, border=4)) > 127)
+    mask = _separate_sparse_gutters(mask)
     return {'path': path, 'im': im, 'small': small, 'scale': scale, 'bg': bg,
             'tol': tol, 'effective_tol': effective_tol, 'inset_full': inset_full, 'mask': mask}
 
@@ -1165,6 +1222,8 @@ def _mostly_blank(img, frac=0.95):
 
 
 def extract_parts(st, mask=None, rotate=False):
+    if rotate:
+        _orientation_ready()
     if mask is None:
         mask = st['mask']
     out, _ = _extract_core(st, mask, rotate)
@@ -1185,7 +1244,13 @@ def split_scan(path, tol=16.0, rotate=False, maxdim=3200, inset_full=0.0):
 def process_state(st, mask, outdir, fmt, quality, rotate):
     validate_output_directory(outdir, [st['path']])
     imgs = extract_parts(st, mask, rotate=rotate)
-    return save_images_new(imgs, st['path'], outdir, fmt, quality)
+    try:
+        written = save_images_new(imgs, st['path'], outdir, fmt, quality)
+    except Exception as exc:
+        if hasattr(exc, 'written'):
+            exc.written = _ProcessedOutputs(exc.written, imgs)
+        raise
+    return _ProcessedOutputs(written, imgs)
 
 
 def process_file(path, outdir, fmt, quality, tol, rotate):
@@ -1874,6 +1939,11 @@ def run_cli(a):
             written = process_file(path, outdir, a.format, a.quality, a.tolerance, a.rotate)
             record['outputs'] = written
             record['status'] = 'ok' if written else 'no_photos'
+            uncertain = _record_orientation(record, written)
+            if uncertain:
+                failures += 1
+                print('%s -> REVIEW REQUIRED: orientation uncertain for %d photo(s); kept unchanged' %
+                      (os.path.basename(path), uncertain))
             if not written:
                 failures += 1
             total += len(written)
@@ -1882,6 +1952,7 @@ def run_cli(a):
         except Exception as exc:
             failures += 1
             record['outputs'] = getattr(exc, 'written', [])
+            _record_orientation(record, record['outputs'])
             total += len(record['outputs'])
             record['error'] = str(exc)
             print('%s -> ERROR: %s' % (path, exc))
@@ -1941,7 +2012,7 @@ def run_gui():
                       values=["PNG (lossless)", "JPEG (quality 95)", "JPEG (quality 88)"])
     cb.grid(row=1, column=1, sticky="w", padx=6, pady=(6, 0))
     rot = tk.BooleanVar(value=False)
-    c_rot = ttk.Checkbutton(opts, text="Auto-rotate sideways photos (experimental)", variable=rot)
+    c_rot = ttk.Checkbutton(opts, text="Guess upright orientation (optional offline model)", variable=rot)
     c_rot.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
     ttk.Label(opts, text="Background tolerance:").grid(row=3, column=0, sticky="w", pady=(6, 0))
     # StringVar deliberately accepts unfinished/invalid edits; validate once at Start.
@@ -2131,6 +2202,10 @@ def run_gui():
                     written = process_state(st, mask, destdir, batch.fmt, batch.quality, batch.rotate)
                     record["outputs"] = written
                     record["status"] = "ok" if written else "no_photos"
+                    uncertain = _record_orientation(record, written)
+                    if uncertain:
+                        errors.append('%s: orientation uncertain for %d photo(s); kept unchanged; review required' %
+                                      (name, uncertain))
                     if not written:
                         errors.append(name + ": no photos detected; review required")
                     count = len(written)
@@ -2148,7 +2223,9 @@ def run_gui():
                     record["status"] = "error"
                     record["error"] = str(exc)
                     if not record["outputs"]:
-                        record["outputs"] = list(getattr(exc, "written", []) or [])
+                        partial = getattr(exc, "written", []) or []
+                        record["outputs"] = list(partial)
+                        _record_orientation(record, partial)
                     errors.append("%s: %s" % (name, exc))
                 finally:
                     q.put(("file", i, count))
@@ -2401,7 +2478,7 @@ def main():
     ap.add_argument("--quality", type=int, default=95, help="JPEG quality (default 95)")
     ap.add_argument("--tolerance", type=float, default=16.0,
                     help="background color tolerance, higher = more aggressive (default 16)")
-    ap.add_argument("--rotate", action="store_true", help="try to auto-rotate sideways photos (experimental)")
+    ap.add_argument("--rotate", action="store_true", help="guess upright quarter-turn orientation with the optional offline model; uncertain results need review")
     ap.add_argument("--regression", nargs="+", metavar="DIR", help=argparse.SUPPRESS)
     ap.add_argument("--sig", metavar="FILE", help=argparse.SUPPRESS)
     ap.add_argument("--compare", metavar="FILE", help=argparse.SUPPRESS)

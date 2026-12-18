@@ -4,6 +4,9 @@ split/
 __pycache__/
 *.pyc
 .venv/
+.venv-orientation/
+# Optional local-only orientation weights; provision explicitly, never commit.
+models/
 
 # Build artifacts (the exe ships as a GitHub release asset)
 PhotoSplit.exe

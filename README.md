@@ -60,8 +60,10 @@ CLI options:
 - `--tolerance`: finite background color-distance threshold (0 through about 441.7).
   CLI default 16; GUI default 20. On an entirely low-contrast page the analysis
   halves the threshold before labeling to avoid fragmenting pale prints.
-- `--rotate`: experimental upright-orientation guess. **Leave this off** unless
-  you have checked its behavior on your collection. Deskew is separate and automatic.
+- `--rotate`: opt-in offline model for upright **0/90/180/270-degree** orientation.
+  Requires the [optional orientation setup](docs/ORIENTATION.md), or the container
+  variant below. Replaces the old edge/brightness heuristic; deskew is separate and
+  automatic. Missing model/dependencies are an explicit error, never a download.
 
 An output collision is an error, not an implicit overwrite/skip. Completed files
 from earlier in a scan or batch remain available if a later file fails. The batch
@@ -191,12 +193,50 @@ printf 'Export directory: %s\n' "$EXPORT_DIR"
 Container build details and the reproducible synthetic smoke-test command are in
 [docs/BUILD.md](docs/BUILD.md#podman-cli-container).
 
+### Optional upright-photo orientation
+
+Build the separate orientation-enabled image (Linux amd64):
+
+```bash
+podman build --platform linux/amd64 --target orientation \
+  -t localhost/photosplit:orientation -f Containerfile .
+```
+
+This downloads **about 312 MB of model weights**, plus hash-locked CPU inference
+dependencies, during the **build only**. It uses the Apache-2.0 RightWayUp Max INT8
+model at a pinned revision; model files and license notices are checked by SHA256.
+This is a relatively new model project, not a security certification or a promise
+of correct orientation. The reviewed source and quality limits are documented in
+[docs/ORIENTATION.md](docs/ORIENTATION.md).
+
+Use the same protected run command, replacing `localhost/photosplit:local` with
+`localhost/photosplit:orientation`. That variant's default arguments include
+`--rotate`; input remains read-only and processing runs with **no network**.
+For explicit settings, the final line can instead be:
+
+```text
+localhost/photosplit:orientation /input --out /output --format jpeg --rotate
+```
+
+Each extracted print is evaluated separately. Accepted quarter-turns use a
+pixel-preserving transpose, not another arbitrary-angle interpolation. **Uncertain
+photos stay unchanged**, with the suggested/applied angle, model score and reason
+recorded per crop in the JSON manifest. A score is not a measured probability of
+being correct on your collection. The CLI returns **1** when any orientation needs
+review, even if all crops were saved successfully; read the manifest before retrying.
+In the GUI, select **Guess upright orientation (optional offline model)** after
+following the optional setup. Ordinary Windows EXE builds do not bundle the model.
+
+To disable guessing, omit `--rotate` from a complete explicit argument list.
+Always review results; landscapes, unusual poses, abstract scenes and damaged
+prints can be ambiguous. The model does not replace human judgment.
+
 ## GUI
 
 1. Add scanned image files (multi-select is supported).
 2. Choose a separate output folder, PNG or JPEG, and tolerance.
 3. Optionally enable **Pause per scan** for mask review, **One subfolder per scan**,
-   or **Also copy the original scan**.
+   **Also copy the original scan**, or upright guessing with the optional model.
 4. Start splitting. Review the result count and errors, then inspect the output photos.
 
 Review tools include paint/erase, add/remove rectangles, shape handles, undo and
@@ -213,7 +253,9 @@ a forced termination that can leave a half-written JPEG under its final name.
 
 ## How extraction works and its limits
 
-The program estimates the scanner background from the image perimeter, labels
+The program estimates the scanner background from a narrow, bounded image perimeter
+(rather than sampling deeply into tightly packed prints), repairs tiny obstructions
+in near-empty page-spanning gutters, labels
 foreground regions, attempts watershed/color-seam splits of touching prints, then
 extracts a minimum-area enclosing rectangle from each detected boundary. A local
 affine transform straightens the print without repeatedly rotating the whole page.
@@ -234,6 +276,9 @@ Known limitations:
   background or neighboring material rather than trimming ambiguous content.
 - Same-account processes with hostile filesystem access are outside this tool's
   protection boundary; it is not an OS sandbox.
+- If photos cover the scanner perimeter, background inference remains ambiguous.
+  Gutter repair cannot reliably distinguish a true separator from identical white
+  scene content that spans essentially the entire sheet. Keep visible gaps/margins.
 
 ## Tests and security work
 

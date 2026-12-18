@@ -15,8 +15,13 @@ concurrency:
 
 jobs:
   podman:
+    name: Podman / ${{ matrix.target }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [lightweight, orientation]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -27,6 +32,10 @@ jobs:
           podman --version
           test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
       - name: Build locked CLI image
-        run: podman build --platform linux/amd64 -t localhost/photosplit:test -f Containerfile .
+        run: podman build --platform linux/amd64 --target ${{ matrix.target }} -t localhost/photosplit:test -f Containerfile .
       - name: Test isolation, bind output and named output volume
+        if: matrix.target == 'lightweight'
         run: python3 tests/container_smoke.py --image localhost/photosplit:test
+      - name: Test real-model inference and manifests without network
+        if: matrix.target == 'orientation'
+        run: python3 tests/container_orientation_smoke.py --image localhost/photosplit:test

@@ -20,6 +20,9 @@ SOURCE_FILE = Path(__file__).resolve().parents[1] / 'photosplit.py'
 MODULE_SOURCE = SOURCE_FILE.read_text(encoding='utf-8')
 GUI_NODE = next(n for n in ast.parse(MODULE_SOURCE).body if isinstance(n, ast.FunctionDef) and n.name == 'run_gui')
 SOURCE = ast.get_source_segment(MODULE_SOURCE, GUI_NODE)
+HELPER_NODE = next(n for n in ast.parse(MODULE_SOURCE).body
+                   if isinstance(n, ast.FunctionDef) and n.name == '_record_orientation')
+HELPER_SOURCE = ast.get_source_segment(MODULE_SOURCE, HELPER_NODE)
 
 class GuiTests(unittest.TestCase):
     def tearDown(self):
@@ -30,6 +33,7 @@ class GuiTests(unittest.TestCase):
     def scenario(self, mode):
         owner = threading.get_ident()
         calls, opened, threads, validations, failures = [], [], [], [], []
+        captured_records = []
         gate = threading.Event()
         started = threading.Event()
         worker_returned = threading.Event()
@@ -104,23 +108,36 @@ class GuiTests(unittest.TestCase):
                     raise ValueError('synthetic analysis failure')
                 return {'path': path, 'mask': 'synthetic-mask'}
 
+            def decision_paths(paths):
+                class Paths(list):
+                    pass
+                result = Paths(paths)
+                result.orientation = [{'output': path, 'abstained': True,
+                                       'applied_correction_ccw_deg': 0,
+                                       'reason': 'upstream_abstained'} for path in paths]
+                return result
+
             def process(st, mask, directory, fmt, quality, rotate):
                 self.assertNotEqual(owner, threading.get_ident())
                 calls.append(('process', st['path'], directory, fmt, quality, rotate))
-                if mode == 'partial_write':
+                if mode in ('partial_write', 'orientation_partial'):
                     exc = OSError('synthetic later crop save failure')
                     exc.written = ['committed-crop-1', 'committed-crop-2']
+                    if mode == 'orientation_partial':
+                        exc.written = decision_paths(exc.written)
                     raise exc
                 if mode in ('cancel_write', 'close_write'):
                     started.set()
                     if not gate.wait(5):
                         raise RuntimeError('test gate timeout')
+                if mode == 'orientation_copy_error':
+                    return decision_paths(['synthetic-result'])
                 return ['synthetic-result']
 
             def copy(path, directory):
                 self.assertNotEqual(owner, threading.get_ident())
                 calls.append(('copy', path, directory))
-                if mode == 'copy_error':
+                if mode in ('copy_error', 'orientation_copy_error'):
                     raise ValueError('synthetic copy failure')
 
             def editor(root, state):
@@ -191,8 +208,10 @@ class GuiTests(unittest.TestCase):
                 setvalue('out', output)
                 if mode.startswith('review_') or mode in ('close_review', 'poll_exception'):
                     setcheck(1, True)
-                if mode in ('immutable', 'copy_error'):
+                if mode in ('immutable', 'copy_error', 'orientation_copy_error'):
                     setcheck(3, True)
+                if mode.startswith('orientation_'):
+                    setcheck(0, True)
                 if mode == 'invalid':
                     for invalid in ('', 'garbage', 'nan', 'inf', '-1', '441.8'):
                         setvalue('tol', invalid)
@@ -282,10 +301,10 @@ class GuiTests(unittest.TestCase):
                     if mode == 'cancel_write':
                         self.assertEqual(len(processes), 1)
                         self.assertIn('Cancelled', status())
-                    if mode == 'partial_write':
+                    if mode in ('partial_write', 'orientation_partial'):
                         self.assertIn('4 photos', status())
                         self.assertIn('synthetic later crop save failure', status())
-                    if mode == 'copy_error':
+                    if mode in ('copy_error', 'orientation_copy_error'):
                         self.assertIn('2 photos', status())
                         self.assertIn('synthetic copy failure', status())
                     if mode == 'analyze_error':
@@ -299,12 +318,17 @@ class GuiTests(unittest.TestCase):
                     return
                 root.after(15, lambda: safely(tick))
 
+            def manifest(directory, records):
+                captured_records.extend(records)
+                return str(Path(directory) / 'synthetic-manifest.json')
+
             namespace = dict(APP_NAME='Synthetic PhotoSplit GUI test', APP_VERSION='test',
                 os=os, math=math, queue=SimpleNamespace(Queue=TestQueue, Empty=queue.Empty),
                 threading=SimpleNamespace(Thread=Thread, Event=threading.Event, Lock=threading.Lock),
                 analyze_scan=analyze, process_state=process, copy_original_safe=copy,
                 validate_output_directory=validate, mask_editor=editor, open_folder=opened.append,
-                write_manifest=lambda directory, records: str(Path(directory) / 'synthetic-manifest.json'))
+                write_manifest=manifest)
+            exec(compile(HELPER_SOURCE, '<orientation_manifest_helper>', 'exec'), namespace)
             exec(compile(SOURCE, '<run_gui_replacement>', 'exec'), namespace)
             with patch.object(tk, 'Tk', Root), patch.object(tk.Variable, 'get', guarded_get), \
                  patch.object(tk.BooleanVar, 'get', guarded_bool), patch.object(tk.Variable, 'set', guarded_set), \
@@ -316,6 +340,13 @@ class GuiTests(unittest.TestCase):
             self.assertFalse(any(t.is_alive() for t in threads))
             if failures:
                 raise failures[0]
+            if mode.startswith('orientation_'):
+                self.assertEqual(len(captured_records), 2)
+                for record in captured_records:
+                    self.assertEqual(record['status'], 'error')
+                    self.assertTrue(record['orientation_review_required'])
+                    self.assertEqual(len(record['orientation']), 2 if mode == 'orientation_partial' else 1)
+                    self.assertEqual([item['output'] for item in record['orientation']], record['outputs'])
             if mode in ('close_analyze', 'close_review'):
                 self.assertFalse(any(c[0] == 'process' for c in calls))
 
@@ -333,7 +364,8 @@ class GuiTests(unittest.TestCase):
 for _mode in ('invalid', 'boundaries', 'immutable', 'validation_reject', 'review_exception',
               'review_callback', 'review_invalid', 'review_skip', 'close_analyze', 'close_review',
               'cancel_analyze', 'cancel_write', 'copy_error', 'analyze_error', 'poll_exception',
-              'done_alive', 'close_write', 'minimum', 'review_ok', 'partial_write'):
+              'done_alive', 'close_write', 'minimum', 'review_ok', 'partial_write',
+              'orientation_partial', 'orientation_copy_error'):
     setattr(GuiTests, 'test_' + _mode, lambda self, mode=_mode: self.scenario(mode))
 
 if __name__ == '__main__':

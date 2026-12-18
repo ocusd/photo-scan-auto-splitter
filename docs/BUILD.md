@@ -28,7 +28,7 @@ Linux CI runs under `xvfb-run -a`, checks that both `xvfb-run` and `xauth` exist
 
 ## Podman CLI container
 
-`Containerfile` uses the official Docker Library Python **3.12.16** Debian
+The default lightweight target in `Containerfile` uses the official Docker Library Python **3.12.16** Debian
 bookworm-slim **linux/amd64** manifest, resolved from
 `docker.io/library/python:3.12-slim-bookworm` on 2026-12-18:
 
@@ -41,7 +41,7 @@ not a floating-tag build. Update the digest deliberately after reviewing upstrea
 security updates, verifying the official registry manifest/config and architecture,
 and rerunning tests. A pin is not evidence of being vulnerability-free and will not
 receive security updates automatically. No `apt` installs or new Python dependencies
-are introduced. Pip installs only the hash-locked runtime wheels; bundled pip is
+are introduced in the lightweight target. Pip installs only the hash-locked runtime wheels; bundled pip is
 part of the base image. Bit-for-bit reproducibility is not claimed.
 
 `.containerignore` is an allowlist, and `COPY` names each admitted application file.
@@ -82,6 +82,31 @@ permissions and SHA-pinned checkout. It publishes no image/artifact/release. Pod
 and host kernel/runner versions are not locked. Native Windows/VM shares, ARM
 emulation, all Podman versions, and enforcing SELinux hosts are not covered by this
 Ubuntu test. This separate workflow does not gate the Windows executable workflow.
+
+### Optional orientation target
+
+Use `--target orientation -t localhost/photosplit:orientation` to opt into the
+additional CPU dependency lock and approximately 312 MB RightWayUp model. The last
+stage remains `lightweight`, preserving the existing default build. Source is
+explicitly copied; only the reviewed provisioner is admitted from `tools/`, not
+host model directories or photos. Downloads occur during this build stage only,
+with fixed size/hash checks and retained upstream licenses/notices. The final
+orientation image returns to UID/GID 1000 and defaults to `--rotate`.
+The provisioner initially publishes owner-only files; this build stage explicitly
+sets its public model assets to root-owned 0644 and model directories to 0755 so
+the non-root runtime can read but cannot modify them.
+
+`tests/container_orientation_smoke.py --image localhost/photosplit:orientation`
+checks actual model preflight/inference, per-crop decisions, review exit codes,
+quarter-turn dimensions, no-clobber reruns and original preservation on generated
+images under `--network=none` and the same read-only mounts. It does not claim
+semantic accuracy on generated rectangles. Container CI tests both targets.
+`.github/workflows/orientation.yml` installs the optional lock and tests native
+imports plus mocked adapter/application behavior on Windows/Linux and Python
+3.12/3.14. Model inference is separately exercised in the Linux container smoke;
+the dependency matrix does not download weights. See [ORIENTATION.md](ORIENTATION.md)
+for the source review, exact pins, API, provisioning and limitations. The ordinary
+Windows build remains lightweight; an orientation-enabled EXE is not produced.
 
 ## Windows build and SBOM
 

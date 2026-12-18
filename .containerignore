@@ -5,4 +5,9 @@
 !requirements.txt
 !photosplit.py
 !safe_output.py
+!orientation.py
+!requirements-orientation.txt
+!tools/
+tools/**
+!tools/fetch_orientation_model.py
 !LICENSE

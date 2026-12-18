@@ -10,6 +10,7 @@ import tempfile
 import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -22,7 +23,7 @@ class GuiIntegrationTests(unittest.TestCase):
     def tearDown(self):
         gc.collect()
 
-    def run_case(self, review):
+    def run_case(self, review, orientation_mode=None):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             source = folder / 'synthetic.png'
@@ -70,6 +71,8 @@ class GuiIntegrationTests(unittest.TestCase):
                     if not began[0]:
                         buttons['Add images...'].invoke()
                         checks = [w for w in widgets if isinstance(w, ttk.Checkbutton)]
+                        if orientation_mode:
+                            root.setvar(checks[0]['variable'], True)
                         if review:
                             root.setvar(checks[1]['variable'], True)
                         buttons['Split photos'].invoke()
@@ -80,7 +83,10 @@ class GuiIntegrationTests(unittest.TestCase):
                     elif str(buttons['Split photos']['state']) == 'normal':
                         status = next(w for w in widgets if isinstance(w, ttk.Label) and w['textvariable'])
                         text = root.getvar(status['textvariable'])
-                        self.assertNotIn('Errors:', text)
+                        if orientation_mode == 'uncertain':
+                            self.assertIn('orientation uncertain for 4 photo(s)', text)
+                        else:
+                            self.assertNotIn('Errors:', text)
                         self.assertIn('4 photos saved', text)
                         self.assertEqual(reviewed[0], review)
                         close()
@@ -107,6 +113,15 @@ class GuiIntegrationTests(unittest.TestCase):
             manifest = json.loads(manifests[0].read_text(encoding='utf-8'))
             self.assertEqual(manifest['records'][0]['status'], 'ok')
             self.assertEqual(len(manifest['records'][0]['outputs']), 4)
+            if orientation_mode:
+                record = manifest['records'][0]
+                self.assertEqual(len(record['orientation']), 4)
+                self.assertEqual(record['orientation_review_required'], orientation_mode == 'uncertain')
+                for item in record['orientation']:
+                    self.assertEqual(item['applied_correction_ccw_deg'],
+                                     0 if orientation_mode == 'uncertain' else 90)
+                    with Image.open(item['output']) as saved:
+                        self.assertEqual(saved.size, (300, 200) if orientation_mode == 'uncertain' else (200, 300))
             self.assertEqual(source.read_bytes(), before)
 
     def test_automatic_gui_saves_real_images(self):
@@ -114,6 +129,16 @@ class GuiIntegrationTests(unittest.TestCase):
 
     def test_mask_review_gui_saves_real_images(self):
         self.run_case(True)
+
+    def test_gui_orientation_saves_rotation_decisions(self):
+        backend = SimpleNamespace(predict=lambda image: SimpleNamespace(angle_cw=90, confidence=.95, abstain=False))
+        with patch('orientation._get_backend', return_value=backend):
+            self.run_case(False, orientation_mode='accepted')
+
+    def test_gui_orientation_abstention_is_visible(self):
+        backend = SimpleNamespace(predict=lambda image: SimpleNamespace(angle_cw=90, confidence=.4, abstain=True))
+        with patch('orientation._get_backend', return_value=backend):
+            self.run_case(False, orientation_mode='uncertain')
 
 
 if __name__ == '__main__':
