@@ -1,0 +1,32 @@
+name: Podman container smoke test
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  podman:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Verify rootless Podman
+        run: |
+          test "$(id -u)" -ne 0
+          podman --version
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+      - name: Build locked CLI image
+        run: podman build --platform linux/amd64 -t localhost/photosplit:test -f Containerfile .
+      - name: Test isolation, bind output and named output volume
+        run: python3 tests/container_smoke.py --image localhost/photosplit:test

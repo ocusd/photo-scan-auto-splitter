@@ -3,6 +3,19 @@
 Base: `GIT-PROTONU/photo-scan-auto-splitter` commit
 `b78e9a5cc404fba155c0181070fa5fb8ebd6d090`.
 
+## Podman CLI support
+
+- Added a digest-pinned official Python/Debian CLI image with hash-locked runtime
+  wheels and an allowlisted build context; no GUI forwarding or container registry
+  publication.
+- Documented rootless Podman commands with read-only source, separate writable bind
+  or named-volume output, non-root identity mapping, offline processing, dropped
+  capabilities, no-new-privileges, read-only root filesystem and temporary scratch.
+- Added opt-in synthetic Podman integration coverage and an independent Linux CI
+  workflow for mount enforcement, output ownership, crop extraction and rerun
+  no-overwrite behavior. See [BUILD.md](BUILD.md#podman-cli-container) for test scope.
+- Documented SELinux labeling risks, VM paths, amd64-only locks and hard-link needs.
+
 ## Fixed and regression-tested
 
 - No silent output replacement: same-stem collisions and reruns fail visibly.

@@ -26,6 +26,63 @@ The suite includes real-Tk lifecycle tests using withdrawn roots and stubbed ima
 
 Linux CI runs under `xvfb-run -a`, checks that both `xvfb-run` and `xauth` exist, and first creates/updates/destroys a real Tk root so unavailable display support fails explicitly rather than silently skipping GUI coverage. The [official Ubuntu 24.04 hosted-image inventory](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md) listed `xvfb` version `2:21.1.12-1ubuntu1.9` when checked on 2026-12-17; it did not separately list `xauth`, so CI verifies that prerequisite at runtime. These lifecycle tests are not interactive GUI acceptance or visual-layout testing.
 
+## Podman CLI container
+
+`Containerfile` uses the official Docker Library Python **3.12.16** Debian
+bookworm-slim **linux/amd64** manifest, resolved from
+`docker.io/library/python:3.12-slim-bookworm` on 2026-12-18:
+
+```text
+sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+```
+
+The immutable manifest selects both the Python runtime and OS filesystem; this is
+not a floating-tag build. Update the digest deliberately after reviewing upstream
+security updates, verifying the official registry manifest/config and architecture,
+and rerunning tests. A pin is not evidence of being vulnerability-free and will not
+receive security updates automatically. No `apt` installs or new Python dependencies
+are introduced. Pip installs only the hash-locked runtime wheels; bundled pip is
+part of the base image. Bit-for-bit reproducibility is not claimed.
+
+`.containerignore` is an allowlist, and `COPY` names each admitted application file.
+No personal scans, test fixtures, checkout credentials, `.git`, build environment,
+or host libraries enter the image. UID/GID 1000 is the image default; no automatic
+`VOLUME` instruction creates hidden writable storage. The CLI entrypoint's default
+arguments read `/input` and write JPEGs/manifests to `/output`. Tk is not needed and
+GUI forwarding is not supported. Changing runtime flags can weaken isolation;
+follow the [README commands](../README.md#run-in-a-podman-container-cli-batch-mode).
+
+Build and test on a **non-root Linux x86_64 account with rootless Podman**:
+
+```bash
+podman build --platform linux/amd64 -t localhost/photosplit:local -f Containerfile .
+python3 tests/container_smoke.py --image localhost/photosplit:local
+```
+
+The smoke runner needs only host Python's standard library. It creates disposable
+synthetic PNG data and a uniquely named test volume, and checks both a bind output
+directory and a named output volume with the documented restrictions:
+
+- Source-file append, source-directory creation and user-owned root-filesystem writes
+  fail specifically with `EROFS`, not merely because the user lacks permissions.
+- The process is non-root, has no effective capabilities, has `NoNewPrivs` enabled,
+  and sees only loopback in its network namespace; `/tmp` remains writable.
+- Atomic hard links work inside the output mount. Four readable JPEG crops of the
+  expected size and a manifest appear; bind outputs belong to the host caller.
+- Success/failure manifests are parsed and checked for schema, source, four outputs
+  on success, and an explicit no-overwrite error with no outputs on rerun.
+- A second run exits 1, preserves every prior output byte, adds a failure manifest,
+  leaves no partial-write temporary files, and leaves the entire input unchanged.
+
+Only synthetic test directories get SELinux `:Z` relabeling. The test removes its
+own temporary data/unique volume, never a user's output volume. It is opt-in rather
+than part of ordinary `unittest` discovery. `.github/workflows/container.yml` builds
+and runs this test on Ubuntu 24.04 using the runner's Podman, with read-only repository
+permissions and SHA-pinned checkout. It publishes no image/artifact/release. Podman
+and host kernel/runner versions are not locked. Native Windows/VM shares, ARM
+emulation, all Podman versions, and enforcing SELinux hosts are not covered by this
+Ubuntu test. This separate workflow does not gate the Windows executable workflow.
+
 ## Windows build and SBOM
 
 In a fresh **Windows x64 / Python 3.12** environment:

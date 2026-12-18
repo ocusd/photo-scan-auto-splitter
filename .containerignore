@@ -1,0 +1,8 @@
+# Allowlist: never send scans, outputs, credentials, .git, or local environments.
+**
+!Containerfile
+!.containerignore
+!requirements.txt
+!photosplit.py
+!safe_output.py
+!LICENSE

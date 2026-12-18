@@ -10,6 +10,10 @@ we deliberately fixed. They are historical evidence, not a required golden outpu
 - `python photosplit.py --help` — CLI smoke check.
 - `python photosplit.py` — GUI; test on disposable generated scans.
 - Follow `docs/BUILD.md` for the pinned, isolated build environment.
+- Container CLI: `podman build --platform linux/amd64 -t localhost/photosplit:local -f Containerfile .`,
+  then `python3 tests/container_smoke.py` on non-root Linux with rootless Podman.
+  Preserve the allowlisted `.containerignore`, explicit `COPY`, digest pin and
+  read-only input/separate writable output commands; never relabel real originals.
 
 ## Ownership and invariants
 

@@ -68,6 +68,129 @@ from earlier in a scan or batch remain available if a later file fails. The batc
 is not an all-or-nothing transaction. Keep the manifest and inspect any errors;
 do not assume every original produced a complete set of results.
 
+## Run in a Podman container (CLI batch mode)
+
+The container processes files locally, with **read-only source photos** at `/input`
+and a **separate writable output mount** at `/output`. It does not run the GUI or
+need display forwarding. The image defaults to JPEG, quality 95, tolerance 16.
+
+### Build and run — rootless Linux, x86_64
+
+From this repository's checkout, build the image once:
+
+```bash
+podman build --platform linux/amd64 -t localhost/photosplit:local -f Containerfile .
+```
+
+The official Python 3.12/Debian slim base is pinned by digest; Python dependencies
+use the existing hash-checked wheel lock. The build needs Internet access, but the
+processing command below has **no network**. `.containerignore` allows only the
+application/build files into the context, never your scans or `.git` directory.
+No image is automatically published or downloaded from this fork's registry.
+
+Replace the source path below with your absolute photo-directory path. Use a new,
+separate output directory that you own; the two directories must not be the same,
+aliases of one another, or contain one another. Do not expose originals through
+the writable output mount. Folder processing is **non-recursive**.
+
+```bash
+SOURCE="/absolute/path/to/scanned-photos"
+OUTPUT="$HOME/photosplit-output"
+mkdir -p "$OUTPUT"
+
+podman run --rm --pull=never \
+  --userns=keep-id:uid=1000,gid=1000 \
+  --network=none --cap-drop=all --security-opt=no-new-privileges \
+  --read-only --read-only-tmpfs=false \
+  --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
+  -v "$SOURCE:/input:ro" \
+  -v "$OUTPUT:/output:rw" \
+  localhost/photosplit:local
+```
+
+`ro` is enforced by the container mount, not just by application convention.
+`--read-only` protects the image's filesystem; `/tmp` is disposable scratch space.
+The image runs as UID/GID 1000, and `keep-id` maps that identity to the calling
+rootless user's host identity, so bind-mounted outputs belong to you. Run without
+`sudo`. The caller must already be allowed to read the source and write the output.
+Do not add `:U` to either mount: it recursively changes host ownership. If source
+access is granted only through a supplementary group, rootless containers may
+need `--group-add=keep-groups` with the `crun` runtime; this is optional and is not
+part of the tested default. Do not loosen the originals' permissions to work around
+an unexplained access error.
+
+To change settings, append the **complete** CLI arguments (they replace the image's
+defaults), for example:
+
+```text
+localhost/photosplit:local /input --out /output --format png --tolerance 20
+```
+
+Use that as the final line of the run command, not as a standalone shell command.
+To show CLI help, use `podman run --rm --network=none localhost/photosplit:local --help`.
+
+### Named output volume instead of a host directory
+
+Create a fresh volume:
+
+```bash
+podman volume create photosplit-output
+```
+
+Use the same run command, replacing **only** the output mount with:
+
+```bash
+  -v photosplit-output:/output:rw
+```
+
+The named volume persists after `--rm` removes the container. Podman initializes a
+new volume's ownership for the image user; an existing volume with incompatible
+ownership can fail with a permission error. Do not recursively change permissions
+on an existing volume containing valuable data just to make a run work.
+
+To copy its results out (on the Podman host/VM, with a fresh destination):
+
+```bash
+EXPORT_DIR=$(mktemp -d "$HOME/photosplit-export.XXXXXX")
+mkdir "$EXPORT_DIR/photos"
+podman volume export photosplit-output --output "$EXPORT_DIR/output.tar" &&
+  tar --keep-old-files --no-same-owner -xf "$EXPORT_DIR/output.tar" -C "$EXPORT_DIR/photos"
+printf 'Export directory: %s\n' "$EXPORT_DIR"
+```
+
+### Platform and filesystem notes
+
+- **SELinux:** the commands deliberately omit `:z`/`:Z`, because Podman relabels
+  host files even when a mount is `ro`. If access is denied, use an administrator-
+  approved labeling policy, or copy scans to a disposable staging directory and
+  add `:Z` to **that copy's** source mount (`:ro,Z`) and to a fresh output mount
+  (`:rw,Z`). Never blindly relabel original photos, a home directory or system
+  directories. The automated test labels only disposable synthetic fixtures.
+- **Windows/macOS:** Podman runs Linux containers in a machine/VM. The examples
+  above are Bash commands for the **Linux Podman host**; bind paths must exist and
+  be accessible there, not merely on the client computer. Use shared directories
+  configured for your Podman machine and their VM-visible paths (or run the
+  commands inside `podman machine ssh`). Do not paste Bash variable/continuation
+  syntax unchanged into PowerShell. A remote named volume and its export live on
+  the Podman server/VM; copy the export back through your configured sharing.
+- **Architecture:** this image and the wheel lock support **Linux amd64/x86_64**,
+  not native ARM or Alpine/musl. `--platform` selects a target; it does not install
+  emulation. ARM machines need separately configured amd64 emulation (not tested).
+- **Output filesystem:** atomic no-overwrite publication needs hard links **within
+  `/output`**, not between input and output. A Linux Podman named volume is useful
+  if a Windows/VM shared directory lacks hard-link support. Unsupported filesystems
+  fail rather than falling back to unsafe writes. Use a local filesystem; container
+  mount paths can hide an underlying network filesystem from application checks.
+- Keep source mounts free of nested mounts with different write permissions. Do
+  not grant `--privileged`, mount engine sockets, or mount your whole home directory.
+  These restrictions reduce exposure; a container is not a security certification.
+- Existing crop names cause a **nonzero exit code**, not replacement or silent
+  skipping. A failed batch may still have completed outputs; inspect its manifests.
+  Keep backups and review crop quality before deleting anything.
+
+Container build details and the reproducible synthetic smoke-test command are in
+[docs/BUILD.md](docs/BUILD.md#podman-cli-container).
+
 ## GUI
 
 1. Add scanned image files (multi-select is supported).
